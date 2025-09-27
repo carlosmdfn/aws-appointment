@@ -1,0 +1,209 @@
+service: appointments-backend
+
+provider:
+  name: aws
+  runtime: nodejs18.x
+  region: us-east-1
+  stage: dev
+  environment:
+    DYNAMO_TABLE: Appointments
+    SNS_TOPIC_ARN: !Ref AppointmentTopic
+    RDS_HOST: appointments-db.c814as6ukodn.us-east-1.rds.amazonaws.com
+    RDS_USER: admin
+    RDS_PASS: Admin123!
+    EVENT_BUS: appointment-bus
+
+  iamRoleStatements:
+    - Effect: Allow
+      Action:
+        - dynamodb:PutItem
+        - dynamodb:Query
+        - dynamodb:GetItem
+        - dynamodb:UpdateItem
+      Resource:
+        - arn:aws:dynamodb:us-east-1:*:table/Appointments
+
+    - Effect: Allow
+      Action:
+        - sns:Publish
+      Resource:
+        - arn:aws:sns:us-east-1:*:appointmentTopic
+
+    - Effect: Allow
+      Action:
+        - sqs:SendMessage
+        - sqs:ReceiveMessage
+        - sqs:DeleteMessage
+        - sqs:GetQueueAttributes
+      Resource:
+        - arn:aws:sqs:us-east-1:*:SQS_PE
+        - arn:aws:sqs:us-east-1:*:SQS_CL
+
+    - Effect: Allow
+      Action:
+        - events:PutEvents
+      Resource: "*"
+
+functions:
+  appointment:
+    handler: src/handlers/appointment.main
+    events:
+      - http:
+          path: appointments
+          method: post
+      - http:
+          path: appointments/{insuredId}
+          method: get
+      - sqs:
+          arn:
+            Fn::GetAtt:
+              - AppointmentReturnQueue
+              - Arn
+
+  appointmentPE:
+    handler: src/handlers/appointmentPE.main
+    events:
+      - sqs:
+          arn:
+            Fn::GetAtt:
+              - SQSPe
+              - Arn
+    environment:
+      RDS_DB: appointments_pe
+
+  appointmentCL:
+    handler: src/handlers/appointmentCL.main
+    events:
+      - sqs:
+          arn:
+            Fn::GetAtt:
+              - SQSCl
+              - Arn
+    environment:
+      RDS_DB: appointments_cl
+
+resources:
+  Resources:
+    AppointmentsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.DYNAMO_TABLE}
+        AttributeDefinitions:
+          - AttributeName: insuredId
+            AttributeType: S
+          - AttributeName: scheduleId
+            AttributeType: N
+        KeySchema:
+          - AttributeName: insuredId
+            KeyType: HASH
+          - AttributeName: scheduleId
+            KeyType: RANGE
+        BillingMode: PAY_PER_REQUEST
+
+    AppointmentTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: appointmentTopic
+
+    SQSPe:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: SQS_PE
+
+    SQSPeSubscription:
+      Type: AWS::SNS::Subscription
+      Properties:
+        TopicArn: !Ref AppointmentTopic
+        Protocol: sqs
+        Endpoint: !GetAtt SQSPe.Arn
+        FilterPolicy:
+          countryISO:
+            - PE
+
+    SQSCl:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: SQS_CL
+
+    SQSClSubscription:
+      Type: AWS::SNS::Subscription
+      Properties:
+        TopicArn: !Ref AppointmentTopic
+        Protocol: sqs
+        Endpoint: !GetAtt SQSCl.Arn
+        FilterPolicy:
+          countryISO:
+            - CL
+
+    SQSPeLambdaPermission:
+      Type: AWS::Lambda::Permission
+      Properties:
+        FunctionName: !Ref AppointmentPELambdaFunction
+        Action: lambda:InvokeFunction
+        Principal: sqs.amazonaws.com
+        SourceArn: !GetAtt SQSPe.Arn
+
+    SQSClLambdaPermission:
+      Type: AWS::Lambda::Permission
+      Properties:
+        FunctionName: !Ref AppointmentCLLambdaFunction
+        Action: lambda:InvokeFunction
+        Principal: sqs.amazonaws.com
+        SourceArn: !GetAtt SQSCl.Arn
+
+    SQSQueuePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref SQSPe
+          - !Ref SQSCl
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: Allow-SNS-SendMessage
+              Effect: Allow
+              Principal:
+                Service: sns.amazonaws.com
+              Action: sqs:SendMessage
+              Resource:
+                - !GetAtt SQSPe.Arn
+                - !GetAtt SQSCl.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !Ref AppointmentTopic
+
+    AppointmentBus:
+      Type: AWS::Events::EventBus
+      Properties:
+        Name: appointment-bus
+
+    AppointmentBusRule:
+      Type: AWS::Events::Rule
+      Properties:
+        Name: AppointmentBusRule
+        EventBusName: !Ref AppointmentBus
+        EventPattern:
+          source:
+            - "appointment.service"
+        Targets:
+          - Arn: !GetAtt AppointmentReturnQueue.Arn
+            Id: "SendToReturnQueue"
+
+    AppointmentReturnQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: appointment-return
+
+    AppointmentBusQueuePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref AppointmentReturnQueue
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: events.amazonaws.com
+              Action: sqs:SendMessage
+              Resource: !GetAtt AppointmentReturnQueue.Arn
